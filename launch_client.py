@@ -16,8 +16,7 @@ from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
 from solders.pubkey import Pubkey
 from solders.system_program import CreateAccountParams, create_account
-from spl.token.instructions import initialize_mint2
-from spl.token.instructions import create_idempotent_associated_token_account
+from tx_builder import ata_ix, initialize_mint2_ix
 
 PUMP_PROGRAM = Pubkey.from_string("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
 PUMP_GLOBAL = Pubkey.from_string("4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf")
@@ -171,11 +170,8 @@ def mint_ixs(payer: Pubkey, mint: Pubkey) -> list:
             from_pubkey=payer, to_pubkey=mint, lamports=1_461_600,
             space=82, owner=TOKEN_PROGRAM,
         )),
-        initialize_mint2(
-            mint=mint, decimals=6, mint_authority=_pda([b"mint-authority"], PUMP_PROGRAM),
-            freeze_authority=None, program_id=TOKEN_PROGRAM,
-        ),
-        create_idempotent_associated_token_account(payer, payer, mint),
+        initialize_mint2_ix(mint, 6, _pda([b"mint-authority"], PUMP_PROGRAM)),
+        ata_ix(payer, payer, mint),
     ]
 
 

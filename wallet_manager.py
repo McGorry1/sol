@@ -1,25 +1,38 @@
-import os
-from solana.keypair import Keypair
-from dotenv import load_dotenv
+"""wallet_manager.py — thin holder for the dev keypair. Config owns decoding."""
+import httpx
+from solders.keypair import Keypair
 
-load_dotenv()
+from config import Settings
+
+LAMPORTS = 1_000_000_000
 
 class WalletManager:
-    def __init__(self):
-        self._private_key = os.getenv('DEV_WALLET_PRIVATE_KEY')
-        self._keypair = None
+    def init(self, settings: Settings):
+        self._settings = settings
+        self._keypair: Keypair | None = None
+
+    @property
+    def keypair(self) -> Keypair:
+            if self._keypair is None:
+                    self._keypair = Keypair.from_bytes(self._settings.dev_secret)
+            return self._keypair
     
     @property
-    def keypair(self):
-        """Lazy loading of keypair - never expose the raw private key"""
-        if not self._keypair:
-            self._keypair = Keypair.from_base58_string(self._private_key)  # Fixed: was from_seed(self._private_key.encode()) which generates wrong keypair for base58 keys
-        return self._keypair
+    def pubkey(self):
+            return self.keypair.pubkey()
     
-    def get_public_key(self):
-        """Safely get the public key without exposing private key"""
-        return str(self.keypair.public_key)
+    @property
+    def address(self) -> str:
+            return str(self.pubkey)
     
-    def __str__(self):
-        """String representation never exposes the private key"""
-        return f"Wallet(public_key={self.get_public_key()})"
+    async def get_sol_balance(self) -> float:
+            body = {"jsonrpc": "2.0", "id": 1, "method": "getBalance",
+                            "params": [self.address]}
+            async with httpx.AsyncClient() as c:
+                    r = await c.post(self._settings.rpc_url, json=body, timeout=20.0)
+            return r.json().get("result", {}).get("value", 0) / LAMPORTS
+    
+    def __str__(self) -> str:
+            return f"Wallet({self.address})"
+    
+    __repr__ = __str__

@@ -32,7 +32,7 @@ class PositionMonitor:
             data = response.json()
             
             if "result" in data and data["result"]["value"]:
-                account = data["result"]["value"]⁰
+                account = data["result"]["value"][0]
                 amount = account["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"]
                 decimals = account["account"]["data"]["parsed"]["info"]["tokenAmount"]["decimals"]
                 return float(amount) / (10 ** decimals)
@@ -100,7 +100,7 @@ class PositionMonitor:
         holders = pool_info.get('holders', 0)
         is_rug_worthy = holders < 1000 and price_liquidity_ratio < 0.01
         
-       return {
+        return {
             "price_liquidity_ratio": price_liquidity_ratio,
             "volume_liquidity_ratio": volume_liquidity_ratio,
             "is_rug_worthy": is_rug_worthy,
