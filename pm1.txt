@@ -1,0 +1,50 @@
+"""position_monitor.py — real balances and market data. No literals."""
+import httpx
+
+import price_feed
+
+LAMPORTS = 1_000_000_000
+
+STAGES = [
+~~(5_000, "fresh"),
+~~(25_000, "early"),
+~~(100_000, "mid"),
+~~(500_000, "late"),
+~~(float("inf"), "mature"),
+]
+
+class PositionMonitor:
+~~def __init__(self, rpc_url: str, state=None):
+~~~~self.rpc_url = rpc_url
+~~~~self.state = state
+
+~~~~async def _rpc(self, method: str, params: list):
+~~~~~~~~body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+~~~~~~~~async with httpx.AsyncClient() as c:
+~~~~~~~~~~~~r = await c.post(self.rpc_url, json=body, timeout=20.0)
+~~~~~~~~return r.json().get("result")
+
+~~~~async def get_token_balance(self, mint: str, owner: str) -> int:
+~~~~~~~~res = await self._rpc("getTokenAccountsByOwner", [
+~~~~~~~~~~~~owner, {"mint": mint}, {"encoding": "jsonParsed"}
+~~~~~~~~])
+~~~~~~~~total = 0
+~~~~~~~~for acct in (res or {}).get("value", []):
+~~~~~~~~~~~~try:
+~~~~~~~~~~~~~~~~total += int(acct["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"])
+~~~~~~~~~~~~except (KeyError, TypeError, ValueError):
+~~~~~~~~~~~~~~~~continue
+~~~~~~~~return total
+
+~~~~async def get_token_balance_ui(self, mint: str, owner: str) -> float:
+~~~~~~~~res = await self._rpc("getTokenAccountsByOwner", [
+~~~~~~~~~~~~owner, {"mint": mint}, {"encoding": "jsonParsed"}
+~~~~~~~~])
+~~~~~~~~total = 0.0
+~~~~~~~~for acct in (res or {}).get("value", []):
+~~~~~~~~~~~~try:
+~~~~~~~~~~~~~~~~info = acct["account"]["data"]["parsed"]["info"]["tokenAmount"]
+~~~~~~~~~~~~~~~~total += float(info["uiAmountString"])
+~~~~~~~~~~~~except (KeyError, TypeError, ValueError):
+~~~~~~~~~~~~~~~~continue
+~~~~~~~~return total
