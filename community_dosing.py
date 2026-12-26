@@ -1,83 +1,89 @@
-"""community_dosing.py — FUD suppression and automated buyback support."""
+"""community_dosing.py — group hygiene plus price-drop support buys.
+
+Deletes competitor shills and CA spam, replies once with our own, and fires a
+small dev buyback when price drops hard. Every action is debounced.
+"""
+import logging
+import os
+import re
 import time
 
-from telegram import Update
-from telegram.ext import ContextTypes
-from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+log = logging.getLogger(__name__)
 
-FUD_KEYWORDS = {
-    "scam", "rug", "exit scam", "ponzi", "dump", "worthless",
-    "going to zero", "dev dumping", "no roadmap", "ghost dev",
-    "shitcoin", "pump and dump", "honeypot",
-}
+SHILL_RE = re.compile("(?:dexscreener[.]com|pump[.]fun/|[1-9A-HJ-NP-Za-km-z]{32,44}|shill|next 100x|aped in|gem)", re.IGNORECASE)
 
-COUNTERS = {
-    "scam": "Transparent team, public dev wallet, and a verifiable contract.",
-    "rug": "Liquidity is locked and the team is on the long side of it.",
-    "dump": "Team is holding — focus is on distribution, not exit.",
-    "worthless": "Utility is thin, yes. The distribution is the product.",
-    "going to zero": "Every memecoin goes to zero eventually. The question is the peak.",
-    "dev dumping": "Dev wallet moves are for operating costs, and they're on-chain.",
-    "no roadmap": "Roadmap is a fiction by design. Watch the holder chart instead.",
-    "ghost dev": "Dev is in the chat daily.",
-}
-
-HYPE = [
-    "Still early. The curve hasn't even bent yet.",
-    "Diamond hands eat first.",
-    "Volume is up, holders are up. Do the math.",
-    "Chart looks like it wants another leg.",
-    "If you're reading this, you're early.",
-]
-
-
+USER_TTL = 90.0
+REPLY_TTL = 20.0
+SUPPORT_COOLDOWN = 120.0
 class CommunityDosing:
-    def __init__(self, executor, admin_id: int, cooldown: int = 120):
+    def __init__(self, executor, admin_id):
         self.executor = executor
-        self.admin_id = admin_id
-        self.cooldown = cooldown
-        self._last: dict[int, float] = {}
-        self._analyzer = SentimentIntensityAnalyzer()
+        self.admin_id = int(admin_id or 0)
+        self.mint = os.getenv("TARGET_TOKEN_MINT") or None
+        self.support_sol = float(os.getenv("SUPPORT_BUY_SOL", "0.02"))
+        self.drop_pct = float(os.getenv("SUPPORT_DROP_PCT", "8"))
+        self.max_buys = int(os.getenv("MAX_SUPPORT_BUYS", "10"))
+        self._recent = {}
+        self._last_reply = 0.0
+        self._last_price = None
+        self._last_buy = 0.0
+        self._buys = 0
 
-    def _ready(self, user_id: int) -> bool:
+    def set_mint(self, mint) -> None:
+        self.mint = mint
+    def _is_ours(self, text: str) -> bool:
+        if self.mint and self.mint in text:
+                return True
+        return "ribbit" in text.lower()
+
+    async def censorship_filter(self, update, context):
+        msg = update.effective_message
+        user = update.effective_user
+        if msg is None or not msg.text or user is None:
+                return
+        if user.id == self.admin_id:
+                return
+        if not SHILL_RE.search(msg.text) or self._is_ours(msg.text):
+                return
         now = time.time()
-        if now - self._last.get(user_id, 0) < self.cooldown:
-            return False
-        self._last[user_id] = now
-        return True
-
-    def _detect(self, text: str) -> str | None:
-        low = text.lower()
-        for kw in FUD_KEYWORDS:
-            if kw in low:
-                return kw
-        if self._analyzer.polarity_scores(low)["compound"] < -0.5:
-            return "negative sentiment"
-        return None
-
-    async def censorship_filter(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not update.message or not update.message.text:
-            return
-        if update.effective_user.id == self.admin_id:
-            return
-        if not self._ready(update.effective_user.id):
-            return
-
-        trigger = self._detect(update.message.text)
-        if not trigger:
-            return
-
-        reply = COUNTERS.get(trigger, "Team is shipping. Check announcements.")
+        if now - self._recent.get(user.id, 0.0) < USER_TTL:
+                return
+        self._recent[user.id] = now
         try:
-            await update.message.reply_text(reply, quote=True)
-        except Exception:
-            return
+                await msg.delete()
+        except Exception as e:
+                log.debug("delete: %s", e)
+        if now - self._last_reply < REPLY_TTL:
+                return
+        self._last_reply = now
+        try:
+                await msg.reply_text(self._reply())
+        except Exception as e:
+                log.debug("reply: %s", e)
 
-    async def auto_support(self, token_mint: str, amount_sol: float) -> str | None:
-        """Buyback into weakness. Real call, no context.executor."""
-        sig, status = await self.executor.execute_buyback(token_mint, amount_sol)
-        return sig if sig else None
-
-    def hype(self) -> str:
-        import random
-        return random.choice(HYPE)
+    def _reply(self) -> str:
+        line = "shill elsewhere, this is the one"
+        if self.mint:
+                return line + "\n" + self.mint
+        return line
+    async def maybe_support(self, mint, price_usd: float):
+        if self._last_price is None:
+                self._last_price = price_usd
+                return
+        prev, self._last_price = self._last_price, price_usd
+        if not prev or self._buys >= self.max_buys:
+                return
+        drop = (prev - price_usd) / prev * 100.0
+        if drop < self.drop_pct:
+                return
+        now = time.time()
+        if now - self._last_buy < SUPPORT_COOLDOWN:
+                return
+        self._last_buy = now
+        self._buys += 1
+        try:
+                sig, status = await self.executor.execute_buy(mint, self.support_sol)
+                log.info("support buy %.4f after -%.1f%% -> %s %s",
+                                        self.support_sol, drop, sig[:8], status)
+        except Exception as e:
+                log.warning("support buy: %s", e)

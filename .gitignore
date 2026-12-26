@@ -40,3 +40,5 @@ ENV/
 Thumbs.db
 wallets.json
 state.json
+c[1-4].txt
+v[1-4].txt

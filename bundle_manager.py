@@ -183,3 +183,6 @@ class BundleManager:
 
     def public_keys(self) -> list[str]:
         return [str(w.pubkey()) for w in self._wallets]
+    
+    def wallets(self) -> list:
+        return list(self._wallets)
