@@ -1,0 +1,188 @@
+     1	"""bundle_manager.py — atomic pump.fun launch via Jito.
+     2	
+     3	Wallets derive deterministically from the dev secret so a restart doesn't orphan
+     4	funded keys. Funding is a separate confirmed bundle; the launch is one bundle of
+     5	<=5 transactions, buys packed by serialized size.
+     6	"""
+     7	import asyncio
+     8	import logging
+     9	
+    10	from solders.hash import Hash
+    11	from solders.keypair import Keypair
+    12	from solders.pubkey import Pubkey
+    13	from solders.system_program import TransferParams, transfer
+    14	from solders.transaction import Transaction
+    15	
+    16	from jito_client import Jito
+    17	from launch_client import plan_launch
+    18	from tx_builder import budget_ixs, build, sign_and_encode, tip_ix
+    19	import wallet_store
+    20	
+    21	log = logging.getLogger(__name__)
+    22	
+    23	MAX_TXS = 5
+    24	MAX_TX_BYTES = 1150
+    25	LAMPORTS = 1_000_000_000
+    26	
+    27	
+    28	class BundleError(RuntimeError):
+    29	    pass
+    30	
+    31	
+    32	class BundleManager:
+    33	    def __init__(self, dev_keypair: Keypair, rpc_url: str, jito_url: str,
+    34	                 store_path: str, count: int = 6, priority_fee: int = 50_000,
+    35	                 tip_lamports: int = 5_000):
+    36	        self.dev = dev_keypair
+    37	        self.rpc_url = rpc_url
+    38	        self.jito = Jito(jito_url)
+    39	        self.store_path = store_path
+    40	        self.count = count
+    41	        self.priority_fee = priority_fee
+    42	        self.tip_lamports = tip_lamports
+    43	        self._wallets = self._load_or_create()
+    44	
+    45	    def _load_or_create(self) -> list[Keypair]:
+    46	        try:
+    47	            existing = wallet_store.load(self.store_path)
+    48	            if len(existing) == self.count:
+    49	                return existing
+    50	        except (FileNotFoundError, ValueError):
+    51	            pass
+    52	        wallets = wallet_store.build(bytes(self.dev), self.count)
+    53	        wallet_store.save(self.store_path, wallets)
+    54	        return wallets
+    55	
+    56	    # ---------- rpc ----------
+    57	
+    58	    async def _rpc(self, method: str, params: list):
+    59	        import httpx
+    60	        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    61	        async with httpx.AsyncClient() as c:
+    62	            r = await c.post(self.rpc_url, json=body, timeout=25.0)
+    63	        data = r.json()
+    64	        if "error" in data:
+    65	            raise BundleError(f"{method}: {data['error'].get('message')}")
+    66	        return data.get("result")
+    67	
+    68	    async def _blockhash(self) -> Hash:
+    69	        res = await self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+    70	        return Hash.from_string(res["value"]["blockhash"])
+    71	
+    72	    async def _confirm_sig(self, sig: str, attempts: int = 20) -> bool:
+    73	        for _ in range(attempts):
+    74	            await asyncio.sleep(2)
+    75	            try:
+    76	                res = await self._rpc("getSignatureStatuses", [[sig]])
+    77	                val = ((res or {}).get("value") or [None])[0]
+    78	                if val and val.get("confirmationStatus") in ("confirmed", "finalized"):
+    79	                    return True
+    80	                if val and val.get("err"):
+    81	                    return False
+    82	            except BundleError:
+    83	                continue
+    84	        return False
+    85	
+    86	    async def _send_tx(self, signed: str) -> str:
+    87	        return await self._rpc("sendTransaction", [signed, {
+    88	            "encoding": "base64", "skipPreflight": False, "maxRetries": 3,
+    89	        }])
+    90	
+    91	    # ---------- funding ----------
+    92	
+    93	    async def fund(self, lamports_each: int) -> str:
+    94	        """One transaction, all transfers, then wait for confirmation."""
+    95	        bh = await self._blockhash()
+    96	        ixs = budget_ixs(self.priority_fee)
+    97	        for w in self._wallets:
+    98	            ixs.append(transfer(TransferParams(
+    99	                from_pubkey=self.dev.pubkey(), to_pubkey=w.pubkey(),
+   100	                lamports=lamports_each,
+   101	            )))
+   102	        tx = build(self.dev.pubkey(), ixs, bh)
+   103	        sig = await self._send_tx(sign_and_encode(tx, self.dev))
+   104	        if not await self._confirm_sig(sig):
+   105	            raise BundleError(f"funding tx not confirmed: {sig}")
+   106	        log.info("funded %d wallets (%s)", len(self._wallets), sig)
+   107	        return sig
+   108	
+   109	    # ---------- launch ----------
+   110	
+   111	    def _pack(self, groups: list[list], payer: Pubkey, bh: Hash) -> list[Transaction]:
+   112	        """Greedily pack instruction groups into size-capped transactions."""
+   113	        out, current = [], []
+   114	        for g in groups:
+   115	            trial = current + g
+   116	            tx = build(payer, budget_ixs(self.priority_fee) + trial, bh)
+   117	            if current and len(bytes(tx)) > MAX_TX_BYTES:
+   118	                out.append(current)
+   119	                current = list(g)
+   120	            else:
+   121	                current = trial
+   122	        if current:
+   123	            out.append(current)
+   124	        if len(out) > MAX_TXS:
+   125	            raise BundleError(f"{len(out)} txs exceeds Jito limit of {MAX_TXS}")
+   126	        return out
+   127	
+   128	    async def launch(self, name: str, symbol: str, uri: str,
+   129	                     dev_buy_sol: float, wallet_buy_sol: float) -> str:
+   130	        plan = plan_launch(
+   131	            self.dev.pubkey(), name, symbol, uri, dev_buy_sol,
+   132	            [wallet_buy_sol] * len(self._wallets),
+   133	        )
+   134	        bh = await self._blockhash()
+   135	        tip_acct = Pubkey.from_string(await self.jito.tip_account())
+   136	
+   137	        # group i+1 belongs to wallet i; group 0 is create (+ dev buy)
+   138	        packed = self._pack(plan.txs, self.dev.pubkey(), bh)
+   139	
+   140	        signed: list[str] = []
+   141	        for idx, ixs in enumerate(packed):
+   142	            body = list(ixs)
+   143	            if idx == len(packed) - 1:
+   144	                body.append(tip_ix(self.dev.pubkey(), tip_acct, self.tip_lamports))
+   145	            tx = build(self.dev.pubkey(), body, bh)
+   146	            signers = [self.dev]
+   147	            if idx == 0:
+   148	                signers.append(plan.mint)
+   149	            # any wallet that owns a buy in this tx must sign it
+   150	            for w in self._wallets:
+   151	                if any(m.pubkey == w.pubkey() and m.is_signer for ix in ixs
+   152	                       for m in ix.accounts):
+   153	                    if w not in signers:
+   154	                        signers.append(w)
+   155	            signed.append(sign_and_encode(tx, *signers))
+   156	
+   157	        bundle_id = await self.jito.send(signed)
+   158	        ok = await self.jito.wait(bundle_id)
+   159	        if not ok:
+   160	            raise BundleError(f"bundle not landed: {bundle_id}")
+   161	        log.info("launched %s bundle %s", plan.mint_pubkey, bundle_id)
+   162	        return bundle_id
+   163	
+   164	    # ---------- exit ----------
+   165	
+   166	    async def sweep(self, destination: Pubkey | None = None) -> str:
+   167	        """Return remaining SOL to the dev wallet."""
+   168	        dest = destination or self.dev.pubkey()
+   169	        bh = await self._blockhash()
+   170	        ixs = budget_ixs(self.priority_fee)
+   171	        for w in self._wallets:
+   172	            bal = await self._rpc("getBalance", [str(w.pubkey())])
+   173	            keep = 5000
+   174	            amount = (bal or {}).get("value", 0) - keep
+   175	            if amount > 0:
+   176	                ixs.append(transfer(TransferParams(
+   177	                    from_pubkey=w.pubkey(), to_pubkey=dest, lamports=amount,
+   178	                )))
+   179	        tx = build(self.dev.pubkey(), ixs, bh)
+   180	        sig = await self._send_tx(sign_and_encode(tx, self.dev, *self._wallets))
+   181	        await self._confirm_sig(sig)
+   182	        return sig
+   183	
+   184	    def public_keys(self) -> list[str]:
+   185	        return [str(w.pubkey()) for w in self._wallets]
+   186	    
+   187	    def wallets(self) -> list:
+   188	        return list(self._wallets)
